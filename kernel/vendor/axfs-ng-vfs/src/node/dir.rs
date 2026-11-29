@@ -227,6 +227,9 @@ impl DirNode {
 
         let mut children = self.cache.lock();
         let entry = self.lookup_locked(name, &mut children)?;
+        if entry.as_dir().is_ok_and(|dir| dir.is_mountpoint()) {
+            return Err(VfsError::ResourceBusy);
+        }
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
             (false, true) => return Err(VfsError::NotADirectory),
@@ -299,12 +302,18 @@ impl DirNode {
         let (mut src_children, mut dst_children) = self.lock_both_cache(dst_dir);
 
         let src = self.lookup_locked(src_name, &mut src_children)?;
+        if src.as_dir().is_ok_and(|dir| dir.is_mountpoint()) {
+            return Err(VfsError::ResourceBusy);
+        }
         if let Ok(dst) = dst_dir.lookup_locked(
             dst_name,
             dst_children
                 .as_mut()
                 .map_or_else(|| src_children.deref_mut(), DerefMut::deref_mut),
         ) {
+            if dst.as_dir().is_ok_and(|dir| dir.is_mountpoint()) {
+                return Err(VfsError::ResourceBusy);
+            }
             if src.inode() == dst.inode() {
                 return Ok(());
             }

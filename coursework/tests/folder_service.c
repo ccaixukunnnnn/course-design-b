@@ -202,31 +202,30 @@ static void scan(struct service *service) {
 
 static void accept_notifications(struct service *service) {
     _Alignas(struct inotify_event) char buffer[8192];
-    for (;;) {
-        ssize_t n = read(service->notify, buffer, sizeof buffer);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == EAGAIN) return;
-        need(n > 0, "read directory events");
-        size_t remaining = (size_t)n;
-        for (const char *cursor = buffer; remaining;) {
-            need(remaining >= sizeof(struct inotify_event), "complete event header");
-            const struct inotify_event *event = (const void *)cursor;
-            need(event->len <= remaining - sizeof *event &&
-                 event->len % _Alignof(struct inotify_event) == 0, "complete event name");
-            if (event->mask & IN_Q_OVERFLOW) {
-                service->overflow++;
-                service->rescan = true;
-                puts("OVERFLOW inotify queue full; reconciling with inbox");
-            }
-            need(!(event->mask & IN_IGNORED), "inbox watch remains active");
-            if ((event->mask & IN_MOVED_TO) && !(event->mask & IN_ISDIR)) {
-                need(event->len && memchr(event->name, 0, event->len), "terminated event name");
-                if (enqueue(service, event->name)) service->event_discovered++;
-            }
-            size_t size = sizeof *event + event->len;
-            cursor += size;
-            remaining -= size;
+    // Level-triggered epoll will report unread events on the next iteration.
+    ssize_t n;
+    do { n = read(service->notify, buffer, sizeof buffer); } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EAGAIN) return;
+    need(n > 0, "read directory events");
+    size_t remaining = (size_t)n;
+    for (const char *cursor = buffer; remaining;) {
+        need(remaining >= sizeof(struct inotify_event), "complete event header");
+        const struct inotify_event *event = (const void *)cursor;
+        need(event->len <= remaining - sizeof *event &&
+             event->len % _Alignof(struct inotify_event) == 0, "complete event name");
+        if (event->mask & IN_Q_OVERFLOW) {
+            service->overflow++;
+            service->rescan = true;
+            puts("OVERFLOW inotify queue full; reconciling with inbox");
         }
+        need(!(event->mask & IN_IGNORED), "inbox watch remains active");
+        if ((event->mask & IN_MOVED_TO) && !(event->mask & IN_ISDIR)) {
+            need(event->len && memchr(event->name, 0, event->len), "terminated event name");
+            if (!service->rescan && enqueue(service, event->name)) service->event_discovered++;
+        }
+        size_t size = sizeof *event + event->len;
+        cursor += size;
+        remaining -= size;
     }
 }
 

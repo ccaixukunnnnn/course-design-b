@@ -72,6 +72,16 @@ int main(void) {
     char root[] = "/tmp/inotify-test-XXXXXX";
     need(mkdtemp(root) != NULL, "make temporary directory");
     need(chdir(root) == 0 && mkdir("from", 0700) == 0 && mkdir("to", 0700) == 0, "prepare directories");
+    int edge = open("edge", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    need(edge >= 0 && close(edge) == 0, "create pathname test file");
+    need(unlinkat(AT_FDCWD, "edge", 1) == -1 && errno == EINVAL, "reject unknown unlink flags");
+    need(unlink("edge/") == -1 && errno == ENOTDIR, "unlink preserves trailing slash");
+    need(rename("edge", "moved-edge/") == -1 && errno == ENOTDIR, "rename preserves trailing slash");
+    need(unlink("edge") == 0, "failed operations preserve the original file");
+    need(rmdir("from/.") == -1 && errno == EINVAL, "reject removal of final dot");
+    need(rename("from/.", "moved-edge") == -1 && errno == EBUSY, "reject rename of final dot");
+    need(unlinkat(AT_FDCWD, "", 0) == -1 && errno == ENOENT, "empty name has no target");
+    puts("PASS rejected pathname mutations preserve original entries");
     check_rename_data();
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     int ep = epoll_create1(EPOLL_CLOEXEC);
