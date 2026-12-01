@@ -7,7 +7,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
-use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
+use axfs_ng_vfs::{Location, MetadataUpdate, NodePermission, NodeType, path::Path};
 use axhal::time::wall_time;
 use axtask::current;
 use linux_raw_sys::{
@@ -17,7 +17,11 @@ use linux_raw_sys::{
 use starry_vm::{VmPtr, vm_write_slice};
 
 use crate::{
-    file::{Directory, FileLike, get_file_like, resolve_at, with_fs},
+    file::{
+        Directory, FileLike, get_file_like,
+        inotify::{self, NOTIFY_NAMESPACE},
+        resolve_at, with_fs,
+    },
     mm::vm_load_string,
     task::AsThread,
     time::TimeValueLike,
@@ -93,8 +97,12 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
     let mode = mode & !current().as_thread().proc_data.umask();
     let mode = NodePermission::from_bits_truncate(mode as u16);
 
+    let _namespace = NOTIFY_NAMESPACE.lock();
     with_fs(dirfd, |fs| {
-        fs.create_dir(path, mode)?;
+        let child = fs.create_dir(path, mode)?;
+        if let Some(dir) = child.parent() {
+            inotify::created(&dir, &child);
+        }
         Ok(0)
     })
 }
@@ -200,6 +208,7 @@ pub fn sys_linkat(
         warn!("Unsupported flags: {flags}");
     }
 
+    let _namespace = NOTIFY_NAMESPACE.lock();
     let old = resolve_at(old_dirfd, old_path.as_deref(), flags)?
         .into_file()
         .ok_or(AxError::BadFileDescriptor)?;
@@ -209,13 +218,35 @@ pub fn sys_linkat(
     let (new_dir, new_name) =
         with_fs(new_dirfd, |fs| fs.resolve_nonexistent(Path::new(&new_path)))?;
 
-    new_dir.link(new_name, &old)?;
+    let child = new_dir.link(new_name, &old)?;
+    inotify::created(&new_dir, &child);
     Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]
 pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<isize> {
     sys_linkat(AT_FDCWD, old_path, AT_FDCWD, new_path, 0)
+}
+
+// Namespace mutations need the literal last component, including "." and "..".
+fn entry_parent(dirfd: i32, path: &str) -> AxResult<(Location, &str)> {
+    if path.is_empty() {
+        return Err(AxError::NotFound);
+    }
+    let trimmed = path.trim_end_matches('/');
+    let (parent, name) = match trimmed.rfind('/') {
+        Some(index) => trimmed.split_at(index + 1),
+        None if trimmed.is_empty() => ("/", ""),
+        None => (".", trimmed),
+    };
+    let base = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    let dir = with_fs(base, |fs| fs.resolve(parent))?;
+    dir.check_is_dir()?;
+    Ok((dir, name))
 }
 
 /// remove link of specific file (can be used to delete file)
@@ -228,14 +259,26 @@ pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<i
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    with_fs(dirfd, |fs| {
-        if flags == AT_REMOVEDIR as _ {
-            fs.remove_dir(path)?;
-        } else {
-            fs.remove_file(path)?;
-        }
-        Ok(0)
-    })
+    if flags != 0 && flags != AT_REMOVEDIR as usize {
+        return Err(AxError::InvalidInput);
+    }
+    let directory = flags != 0;
+    let _namespace = NOTIFY_NAMESPACE.lock();
+    let (dir, name) = entry_parent(dirfd, &path)?;
+    match name {
+        "" | "." | ".." if !directory => return Err(AxError::IsADirectory),
+        "" => return Err(AxError::ResourceBusy),
+        "." => return Err(AxError::InvalidInput),
+        ".." => return Err(AxError::DirectoryNotEmpty),
+        _ => {}
+    }
+    let child = dir.lookup_no_follow(name)?;
+    if path.ends_with('/') {
+        child.check_is_dir()?;
+    }
+    dir.unlink(name, directory)?;
+    inotify::deleted(&dir, &child);
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -283,8 +326,13 @@ pub fn sys_symlinkat(
     let linkpath = vm_load_string(linkpath)?;
     debug!("sys_symlinkat <= target: {target:?}, new_dirfd: {new_dirfd}, linkpath: {linkpath:?}");
 
+    let _namespace = NOTIFY_NAMESPACE.lock();
     with_fs(new_dirfd, |fs| {
-        fs.symlink(target, linkpath)?;
+        let (dir, name) = fs.resolve_nonexistent(Path::new(&linkpath))?;
+        fs.symlink(target, linkpath.as_str())?;
+        if let Ok(child) = dir.lookup_no_follow(name) {
+            inotify::created(&dir, &child);
+        }
         Ok(0)
     })
 }
@@ -506,11 +554,42 @@ pub fn sys_renameat2(
          new_path: {new_path}, flags: {flags}"
     );
 
-    let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(&old_path)))?;
-    let (new_dir, new_name) =
-        with_fs(new_dirfd, |fs| fs.resolve_nonexistent(Path::new(&new_path)))?;
-
-    old_dir.rename(&old_name, &new_dir, new_name)?;
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0
+        || flags & RENAME_EXCHANGE != 0 && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0
+    {
+        return Err(AxError::InvalidInput);
+    }
+    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+        return Err(AxError::Unsupported);
+    }
+    let _namespace = NOTIFY_NAMESPACE.lock();
+    let (old_dir, old_name) = entry_parent(old_dirfd, &old_path)?;
+    let (new_dir, new_name) = entry_parent(new_dirfd, &new_path)?;
+    if matches!(old_name, "" | "." | "..") || matches!(new_name, "" | "." | "..") {
+        return Err(AxError::ResourceBusy);
+    }
+    let source = old_dir.lookup_no_follow(old_name)?;
+    if old_path.ends_with('/') || new_path.ends_with('/') {
+        source.check_is_dir()?;
+    }
+    let previous = match new_dir.lookup_no_follow(new_name) {
+        Ok(entry) => Some(entry),
+        Err(error) if error.canonicalize() == AxError::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if flags & RENAME_NOREPLACE != 0 && previous.is_some() {
+        return Err(AxError::AlreadyExists);
+    }
+    old_dir.rename(old_name, &new_dir, new_name)?;
+    if let Some(previous) = previous {
+        if inotify::same_object(&source, &previous) {
+            return Ok(0);
+        }
+        if previous.is_dir() {
+            inotify::invalidate_directory(&previous);
+        }
+    }
+    inotify::moved((&old_dir, old_name), (&new_dir, new_name), &source);
     Ok(0)
 }
 
